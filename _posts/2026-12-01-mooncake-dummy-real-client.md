@@ -3,6 +3,7 @@ title: Mooncake Store Dummy Client 与 Real Client 架构梳理：挂载、心�
 date: 2026-12-01 10:00:00 +0800
 categories: [mooncake系列]
 tags: [mooncake系列]
+mermaid: true
 ---
 
 ## 简介
@@ -30,21 +31,29 @@ Dummy / Real 模式把这两件事拆开了：推理引擎里只留一个轻薄�
 
 先把全局画出来：
 
-```text
-推理引擎进程（DummyClient）                          mooncake_client 进程（RealClient）
-┌───────────────────────────────┐                  ┌──────────────────────────────────┐
-│ DummyClient : PyClient        │  coro_rpc / TCP  │ RealClient                       │
-│  client_id_ = 随机 UUID        │ ───────────────▶ │  *_dummy_helper / ping / ...     │
-│                               │  KV 请求 + 心跳   │  shm_contexts_[client_id]         │
-│ ShmHelper（memfd 段）          │                  │   ├─ mapped_shms[]（mmap 同一 fd）│
-│  ├─ KV 池段（mem pool）        │  UDS（只传 fd）   │   ├─ client_buffer_allocator     │
-│  └─ local buffer 段（中转区）   │ ◀──────────────▶ │   └─ active_handles              │
-│                               │                  │                                  │
-│ hot_cache_base_（只读 mmap）   │                  │ Client（StoreClient）──▶ master   │
-│ ping_thread_（每 1s）          │                  │   └─ transfer engine ──▶ peers   │
-└──────────────┬────────────────┘                  └───────────────┬──────────────────┘
-               │         数据真正走的路：同一份 memfd 物理页          │
-               └───────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph ENG["推理引擎进程"]
+        DC["DummyClient : PyClient<br/>client_id_ = 随机 UUID<br/>ping_thread_（每 1s）"]
+        SHM["ShmHelper（memfd 段）<br/>KV 池段（mem pool）<br/>local buffer 段（中转区）"]
+        HC["hot_cache_base_（只读 mmap）"]
+    end
+
+    subgraph REAL["mooncake_client 进程"]
+        RC["RealClient<br/>*_dummy_helper / ping / ...<br/>shm_contexts_（按 client_id 分桶）<br/>mapped_shms（mmap 同一 fd）<br/>client_buffer_allocator<br/>active_handles"]
+        CL["Client（StoreClient）<br/>transfer engine"]
+        LHC["LocalHotCache（memfd）"]
+    end
+
+    MASTER[("master")]
+    PEERS[("peers")]
+
+    DC -->|coro_rpc / TCP<br/>KV 请求 + 心跳| RC
+    DC <-->|UDS<br/>只传 fd| RC
+    SHM <-->|共享内存<br/>同一份 memfd 物理页| RC
+    LHC -.->|只读 mmap，fd 经 UDS 传来| HC
+    CL --> MASTER
+    CL --> PEERS
 ```
 
 三个通道各司其职，**职责边界非常清楚：TCP 走请求，UDS 走文件描述符，数据走共享内存**。
@@ -122,17 +131,32 @@ real 侧 `handle_ipc_shm_register`（`src/real_client.cpp:6853-6868`）收下后
 
 ### 挂完之后的世界
 
-```text
-dummy 进程 VA                     同一份 memfd 物理页              real 进程 VA
-0x7f20_0000_0000 ──┬────────────▶ ┌────────────────────┐ ◀────────────┬── 0x7f3a_0000_0000
-   KV 池段          │              │  memfd: kv_pool    │              │    mapped_shms[0]
-                   │              └────────────────────┘              │    offset = +0x1a0_0000_0000
-0x7f18_0000_0000 ──┼────────────▶ ┌────────────────────┐ ◀────────────┼── 0x7f38_0000_0000
-   local buffer    │              │  memfd: local_buf  │              │    mapped_shms[1] + allocator
-                   │              └────────────────────┘              │
-hot_cache_base_ ───┼── 只读 ────▶ ┌────────────────────┐ ◀── real 创建 ─┘   LocalHotCache
-                   └───────────── │  memfd: hot cache  │
-                                  └────────────────────┘
+```mermaid
+flowchart LR
+    subgraph DVA["dummy 进程 VA"]
+        D1["0x7f20_0000_0000<br/>KV 池段"]
+        D2["0x7f18_0000_0000<br/>local buffer"]
+        D3["hot_cache_base_（只读）"]
+    end
+
+    subgraph PHYS["同一份 memfd 物理页"]
+        P1["memfd: kv_pool"]
+        P2["memfd: local_buf"]
+        P3["memfd: hot cache"]
+    end
+
+    subgraph RVA["real 进程 VA"]
+        R1["0x7f3a_0000_0000<br/>mapped_shms 第 0 段<br/>offset = +0x1a0_0000_0000"]
+        R2["0x7f38_0000_0000<br/>mapped_shms 第 1 段 + allocator"]
+        R3["LocalHotCache"]
+    end
+
+    D1 <-->|mmap| P1
+    P1 <-->|mmap 同一个 fd| R1
+    D2 <-->|mmap| P2
+    P2 <-->|mmap 同一个 fd| R2
+    D3 <-->|只读 mmap| P3
+    P3 <-->|real 创建| R3
 ```
 
 地址翻译的代码很短：`map_dummy_range_in_shm`（`real_client.cpp:449-467`）先做一遍严格的区间检查（`dummy_addr` 必须落在 `[dummy_base_addr, dummy_base_addr + shm_size)` 内，`offset`、`size` 不能越界，还要防加法溢出），然后 `out_real = dummy_addr + shm_addr_offset + offset`。`map_dummy_buffer_to_real`（469-493）在外面套了一个 `last_hit_shm` 缓存——批量请求里的地址往往集中在同一段，先试上次命中的段。`map_dummy_addrs_to_real_ptrs`（508-541）对一批地址循环翻译，**任何一个落在所有已映射段之外，整批返回 `DUMMY_BUFFER_NOT_MAPPED`**（531-535）。
@@ -174,13 +198,26 @@ real 侧的 `ping`（`real_client.cpp:6663-6695`）只有三步：持 `dummy_cli
 
 把上面几段串起来，一个 dummy 被判定过期后的恢复路径是：
 
-```text
-monitor: TTL 到期 ──▶ unmap_shm_internal(id) ──▶ expired_dummy_clients_[id]=now
-                                                      │
-dummy:  业务请求 ──▶ shm_contexts_ 查不到 ──▶ DUMMY_BUFFER_NOT_MAPPED（记 shm_not_mapped_total）
-dummy:  下一次 ping ──▶ 无 context 且在 expired 集合 ──▶ NEED_REMOUNT
-dummy:  ping_thread 把非 OK 当失败 ──▶ connected_=false ──▶ 重注册所有段（UDS）
-real:   map_shm_internal_with_device ──▶ clear_expired_dummy_marker ──▶ 下一次 ping OK
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Dummy（引擎进程）
+    participant M as Real 监控线程
+    participant R as Real RPC handler
+
+    M->>M: TTL 到期，unmap_shm_internal(id)
+    Note over M: shm_contexts_ 擦掉该 id<br/>expired_dummy_clients_ 记下该 id
+    D->>R: 业务请求
+    R-->>D: DUMMY_BUFFER_NOT_MAPPED
+    Note over D: shm_not_mapped_total 计数
+    D->>R: 下一次 ping(id)
+    R-->>D: NEED_REMOUNT（无 context 且在 expired 集合）
+    Note over D: 非 OK 视为失败，connected_ = false
+    D->>R: 重注册所有段（UDS）
+    Note over R: map_shm_internal_with_device<br/>clear_expired_dummy_marker
+    D->>R: 再 ping
+    R-->>D: OK
+    Note over D: connected_ = true，恢复服务
 ```
 
 还有一个 dummy 侧的小补丁值得知道（`mark_shms_unregistered`，`dummy_client.cpp:698-728`）：批量操作失败拿到 `DUMMY_BUFFER_NOT_MAPPED` 时，把本地 `shm->registered` 标志清掉。原因是 monitor 的 TTL 驱逐对 dummy 是「看不见」的——它本地的标志还写着已注册，下一次 `register_buffer` 会变成静默 no-op（`dummy_client.cpp:781`）。清掉之后，下一次 `register_buffer` 才会真正重发 fd。
@@ -237,18 +274,20 @@ GPU 显存有一条旁路：`batch_put_from` 和 `get_into` 开头都先 `try_ex
 
 这是 Dummy / Real 模式最有意思的部分。官方文档的拓扑是**每台机器一个 real client**（`docs/source/deployment/ssd/ssd-offload.md:371`：「Each machine requires its own real client process」），而一台机器上跑多个引擎进程是常态——llm-d 把它部署成 DaemonSet 的 `standalone-store` 模式，「vLLM ranks are pure requesters」（`docs/source/deployment/kubernetes-deployment-guide/llm-d-integration.md:26-33`）；SGLang 的 `standalone_storage` 同样是连到本机的 real client（`docs/source/deployment/integrations/sglang/hicache-integration-v1.md:242-323`，「Must be running locally」）。所以这不是「能不能」的问题，而是**设计目标**。仓库里也有专门的测试 `mooncake-wheel/tests/test_multi_dummy_clients.py`：两个进程各自 `setup_dummy` 到同一个 `127.0.0.1:50052`，client1 写 key1，client2 轮询看到后读、重写、删，再写 key2 让 client1 做同样的事——断言的是**跨 dummy 的对象可见性和数据正确性**。
 
-```text
-             ┌──────────────┐  TCP+UDS   ┌──────────────┐  TCP+UDS   ┌──────────────┐
-             │ Dummy A      │ ─────────▶ │              │ ◀───────── │ Dummy B      │
-             │ id=UUID_A    │            │  RealClient  │            │ id=UUID_B    │
-             │ KV池A + 中转A │            │  一个 Client  │            │ KV池B + 中转B │
-             └──────────────┘            │  一个 TE      │            └──────────────┘
-             ┌──────────────┐            │  一个热缓存   │            ┌──────────────┐
-             │ Dummy C      │ ─────────▶ │  一把全局锁   │ ◀───────── │ Dummy D      │
-             │ id=UUID_C    │            │  一个 UDS 线程│            │ ...          │
-             └──────────────┘            └──────┬───────┘            └──────────────┘
-                                                ▼
-                                              master
+```mermaid
+flowchart TB
+    DA["Dummy A<br/>id = UUID_A<br/>KV 池 A + 中转 A"]
+    DB["Dummy B<br/>id = UUID_B<br/>KV 池 B + 中转 B"]
+    DC["Dummy C<br/>id = UUID_C<br/>KV 池 C + 中转 C"]
+    DD["Dummy D<br/>id = UUID_D<br/>……"]
+    RC["RealClient<br/>一个 Client · 一个 transfer engine · 一个热缓存<br/>一把 dummy_client_mutex_ · 一个 UDS 线程<br/>一个 coro_rpc 服务（RPC 线程默认 1）"]
+    MASTER[("master")]
+
+    DA <-->|TCP + UDS| RC
+    DB <-->|TCP + UDS| RC
+    DC <-->|TCP + UDS| RC
+    DD <-->|TCP + UDS| RC
+    RC --> MASTER
 ```
 
 ### 代码里所有状态都按 client_id 分桶
@@ -354,36 +393,3 @@ real 进程崩了，所有 dummy 的 ping 同时失败、同时进入 2s 重连�
 5. **`register_buffer` 是整段语义。** 必须是段的基地址和整段大小，传子区间直接报错（`dummy_client.cpp:770-778`）。
 6. **热缓存对 dummy 只读。** 想写热缓存只能通过 real 的 `put` 路径由 `Client` 填充；dummy 不能改 `hot_cache_base_` 指向的页。
 7. **多 dummy 之间没有隔离。** 共享 key 空间、带宽、RPC 线程和热缓存 LRU；需要隔离请分 real。
-
-## 附：关键代码位置索引
-
-| 关注点 | 位置 |
-|---|---|
-| Dummy 构造 / client_id 生成 | `src/dummy_client.cpp:272-279` |
-| RPC 调用封装与断连白名单 | `src/dummy_client.cpp:177-270` |
-| 挂载入口 `setup_dummy` | `src/dummy_client.cpp:478-562` |
-| UDS 注册 `register_shm_via_ipc` | `src/dummy_client.cpp:422-476` |
-| 热缓存 fd 请求 `request_hot_cache_fd` | `src/dummy_client.cpp:1690-1741` |
-| 整段注册 `register_buffer` | `src/dummy_client.cpp:730-790` |
-| 心跳线程 `ping_thread_main` | `src/dummy_client.cpp:1578-1681` |
-| 按值写 / 按地址写 / 读 | `src/dummy_client.cpp:841-877`、888、1171-1208、1274-1322 |
-| real 侧 RPC 注册表 | `src/real_client_main.cpp:43-112` |
-| real 启动参数 | `src/real_client_main.cpp:15-40` |
-| 挂载核心 `map_shm_internal_with_device` | `src/real_client.cpp:2440-2530` |
-| 卸载 `unmap_shm_internal` | `src/real_client.cpp:2532-2563` |
-| 地址翻译 | `src/real_client.cpp:449-541` |
-| `ping` | `src/real_client.cpp:6663-6695` |
-| TTL 监控线程 | `src/real_client.cpp:6709-6804` |
-| UDS 服务与两种请求处理 | `src/real_client.cpp:6813-6914` |
-| 按值写落点 `put_internal` | `src/real_client.cpp:1957-2016` |
-| `get_buffer` 的 real 侧 | `src/real_client.cpp:3040-3147` |
-| 读路径 post 到工作池 | `src/real_client.cpp:4828-4889` |
-| `ShmContext` / `MappedShm` / 监控成员 | `include/real_client.h:950-1085` |
-| UDS socket 名解析 / acceptor | `src/uds_transport.cpp:173-179`、338-445 |
-| real→master 心跳 | `src/client_service.cpp:5061-5259` |
-| 热缓存初始化 | `src/client_service.cpp:5395-5454` |
-| 热缓存数据结构 | `include/local_hot_cache.h` |
-| 传输提交 | `src/transfer_task.cpp:1240-1345`、`1464-1493` |
-| dummy 相关指标 | `include/client_metric.h:1313-1325` |
-| Python 绑定 `setup_dummy` | `mooncake-integration/store/store_py.cpp:2273-2295` |
-| 多 dummy 测试 | `mooncake-wheel/tests/test_multi_dummy_clients.py` |
