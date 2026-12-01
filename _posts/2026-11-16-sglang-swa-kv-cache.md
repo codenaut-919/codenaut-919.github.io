@@ -94,7 +94,7 @@ req_to_token[req, pos] ──> full_id ──┬──> full_kv_pool[full_layer]
 - `full_kv_pool`：容量 `size`，层数 = Full 层数；
 - `swa_kv_pool`：容量 `size_swa`，层数 = SWA 层数。
 
-两个子池默认都是 MHA 池，也可以通过 `full_kv_pool_class` / `swa_kv_pool_class` 换成 MLA、DSA 等实现，所以 SWA 层和 Full 层的 head 数、head_dim 甚至 KV 格式可以不同（GPT-OSS、DeepSeek-V4 就是这种情况）。
+两个子池默认都是 MHA 池，也可以通过 `full_kv_pool_class` / `swa_kv_pool_class` 换成 MLA、DSA 等实现，所以 SWA 层和 Full 层的 head 数、head_dim 甚至 KV 格式可以不同。MiMo-V2、Gemma4、Inkling 的 config 里就有单独的 `swa_num_key_value_heads` / `swa_head_dim`。
 
 每个子池只有自己那部分层，所以全局 layer_id 要翻译成子池内的局部下标。`layers_mapping`（154-159 行）就是这张表：
 
