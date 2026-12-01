@@ -3,6 +3,7 @@ title: SGLang SWA KV Cache 设计详解：与 Full KV Cache 的对比
 date: 2026-11-16 10:00:00 +0800
 categories: [大模型相关杂记]
 tags: [大模型相关杂记]
+mermaid: true
 ---
 
 ## 简介
@@ -65,12 +66,12 @@ SGLang 为此实现了一套 **Hybrid SWA KV Cache**：Full 层和 SWA 层各用
 
 SGLang 的解法可以归纳为一句话：**Full 层和 SWA 层各用一个 KV 池，Full 池的槽位 id 作为"主 id"，SWA 池通过映射表挂在 Full id 上，SWA 槽位可以在请求运行中提前释放。**
 
-```
-req_to_token[req, pos] ──> full_id ──┬──> full_kv_pool[full_layer][full_id]
-                                     │
-                                     └──> full_to_swa_index_mapping[full_id] = swa_id
-                                                    │
-                                                    └──> swa_kv_pool[swa_layer][swa_id]
+```mermaid
+flowchart LR
+    RTT["req_to_token(req, pos)"] --> FID["full_id"]
+    FID --> FKV["full_kv_pool(full_layer, full_id)"]
+    FID --> MAP["full_to_swa_index_mapping(full_id) = swa_id"]
+    MAP --> SKV["swa_kv_pool(swa_layer, swa_id)"]
 ```
 
 涉及的主要组件：
@@ -397,10 +398,10 @@ req.kv.set_evicted_seqlen(SWA, new_evicted_seqlen)
 
 `SWAComponent`（`mem_cache/unified_cache/components/swa.py`）的核心概念是 **tombstone**：内部节点的 SWA `value = None`，但 Full value 还在，节点结构保留。
 
-```
-root ── [0, 4096)      Full: ✓   SWA: tombstone
-          └── [4096, 6144)  Full: ✓   SWA: tombstone
-                └── [6144, 8192)  Full: ✓   SWA: ✓    <- 最后一个窗口（window=2048）
+```mermaid
+flowchart TB
+    N0["0 到 4096<br/>Full: ✓　SWA: tombstone"] --> N1["4096 到 6144<br/>Full: ✓　SWA: tombstone"]
+    N1 --> N2["6144 到 8192<br/>Full: ✓　SWA: ✓<br/>最后一个窗口（window=2048）"]
 ```
 
 上图是一个 8K 前缀，窗口 2048。只有最后一段需要 SWA，前面的 SWA 可以全部释放，Full 必须保留。之后一个新请求匹配到 8192 时，SWA 层只读 `[6144, 8192)`，正好都在。

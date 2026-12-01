@@ -3,6 +3,7 @@ title: DeepInfer KV Cache 管理机制梳理
 date: 2026-11-03 10:00:00 +0800
 categories: [deepseek系列, deepinfer拆解]
 tags: [deepinfer, kv-cache, 推理框架]
+mermaid: true
 ---
 
 这篇文章梳理 DeepInfer 在 GPU 侧管理 KV cache 的完整机制：显存怎么规划、物理上怎么布局、块怎么分配与记账、调度时如何分配与抢占释放、fork 的写时复制怎么做，以及对外落盘接口约定了什么。目标是把这套设计讲清楚，而不是逐行导读源码，所以下文会尽量用机制和数据流来叙述。
@@ -35,24 +36,27 @@ block_size 固定为 128。压缩率为 `r` 的层，一个 block 只存 `128 / 
 
 ### 总体流程
 
-```
-LLMEngine.__init__
-  └─ profile_num_available_blocks()
-       ├─ model_runner.profile_run()          # 跑一次最大 batch，量峰值显存
-       └─ num_gpu_blocks = (可用显存 - 2×state) / block_bytes → world all-reduce 平均
-  └─ BlockManager(num_gpu_blocks) / BlockManager(num_state_seqs)
-  └─ init_cache_engine() → CacheEngine → GPUCacheInterface（每层 KVCache view）
-  └─ warm_up_model()（CUDA graph 捕获，使用真实 cache）
+```mermaid
+flowchart TB
+    subgraph INIT["初始化阶段"]
+        A["LLMEngine.__init__"] --> P["profile_num_available_blocks()"]
+        P --> P1["model_runner.profile_run()<br/>跑一次最大 batch，量峰值显存"]
+        P --> P2["num_gpu_blocks = (可用显存 - 2×state) / block_bytes<br/>world all-reduce 平均"]
+        A --> BM["BlockManager(num_gpu_blocks) / BlockManager(num_state_seqs)"]
+        A --> CE["init_cache_engine() → CacheEngine → GPUCacheInterface<br/>每层 KVCache view"]
+        A --> WU["warm_up_model()<br/>CUDA graph 捕获，使用真实 cache"]
+    end
 
-每个 step
-  scheduler._schedule()                       # 持 BlockManagerMutexAcquire
-    ├─ prefill：allocate_seq / fork 克隆
-    └─ decode ：_append_slot / _preempt
-  → 若有 clone_states/clone_blocks/zero_states：worker 上做 GPU 拷贝
-  → prepare_tensor_input：block_table → slot_mapping / state_block_idx
-  → forward：store_kv_cache 写入、load_paged_kv_cache 读取
-  → process_outputs：commit_processed_tokens，free 结束的 seq
-  → 下一步 pre_sampler_sync：DeferredRelease 解 pin 克隆源
+    subgraph STEP["每个 step"]
+        S1["scheduler._schedule()<br/>持 BlockManagerMutexAcquire"] --> S1a["prefill：allocate_seq / fork 克隆"]
+        S1 --> S1b["decode：_append_slot / _preempt"]
+        S1a --> S2["若有 clone_states / clone_blocks / zero_states<br/>worker 上做 GPU 拷贝"]
+        S1b --> S2
+        S2 --> S3["prepare_tensor_input<br/>block_table → slot_mapping / state_block_idx"]
+        S3 --> S4["forward<br/>store_kv_cache 写入、load_paged_kv_cache 读取"]
+        S4 --> S5["process_outputs<br/>commit_processed_tokens，free 结束的 seq"]
+        S5 --> S6["下一步 pre_sampler_sync<br/>DeferredRelease 解 pin 克隆源"]
+    end
 ```
 
 ## 显存规划：block 数是怎么算出来的
@@ -140,9 +144,11 @@ num_state_slots = int(max_num_seqs * DEEPINFER_NUM_STATE_SLOTS_RATIO) + 1   # �
 
 一个 block 是一段连续字节，按 runtime 层序把各层依次排进去：
 
-```
-block i: [L0.ica | L0.ca | L1.ica | L1.ca | ... | Ln.ca | pad]
-          └ 每段按 32B 对齐            └ 总长对齐到 lcm(align_to, bytes_per_token)
+```mermaid
+flowchart LR
+    subgraph BLK["block i（每段按 32B 对齐；总长对齐到 lcm(align_to, bytes_per_token)）"]
+        B0["L0.ica"] --> B1["L0.ca"] --> B2["L1.ica"] --> B3["L1.ca"] --> B4["……"] --> B5["Ln.ca"] --> B6["pad"]
+    end
 ```
 
 - 每段长度 = `(128 // r) × 每 token 字节数`，再向上对齐到 32B，offset 累加。
@@ -155,9 +161,11 @@ block i: [L0.ica | L0.ca | L1.ica | L1.ca | ... | Ln.ca | pad]
 
 ### state slot 的内部排布
 
-```
-state slot s: [ stored region: 需落盘的 SWA 层 ... ][ dropped region: YoCo consumer SWA 层 ... | compression state ... ]
-               └ state_size_to_disk 只取这一段（inference 布局）
+```mermaid
+flowchart LR
+    subgraph SLOT["state slot s"]
+        SR["stored region<br/>需落盘的 SWA 层 ……<br/>state_size_to_disk 只取这一段（inference 布局）"] --> DR["dropped region<br/>YoCo consumer SWA 层 ……"] --> CS["compression state ……"]
+    end
 ```
 
 - **SWA 分组**：`_is_dropped_swa_layer(cfg, layer_id)` 在 `n_prefill_layer < num_hidden_layers` 时把 `layer_id >= n_prefill_layer` 的层划入 dropped region。这些是 YoCo consumer 层，恢复时可以靠 prefill 重算，所以不落盘。分组只由模型 config 决定，与 YoCo 截断模式无关。

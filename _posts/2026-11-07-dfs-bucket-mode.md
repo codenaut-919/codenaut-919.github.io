@@ -3,6 +3,7 @@ title: Mooncake DFS Bucket 模式简要梳理
 date: 2026-11-07 10:00:00 +0800
 categories: [mooncake系列]
 tags: [mooncake系列]
+mermaid: true
 ---
 
 ## 简介
@@ -74,13 +75,12 @@ Bucket 模式提出了一个更朴素的想法：**既然我们存的是不可�
 
 画出来大概是这样：
 
-```text
-bucket_000007.data  (预分配到 bucket_capacity, 稀疏文件)
-+----------------------+------------+----------------------+------------+-----+
-| object A value bytes | zero pad   | object B value bytes | zero pad   | ... |
-+----------------------+------------+----------------------+------------+-----+
-^ A.offset             ^            ^ B.offset = A.end()
-                       A.object_size..A.aligned_size (补零, 不写也不读)
+```mermaid
+flowchart LR
+    subgraph F["bucket_000007.data（预分配到 bucket_capacity，稀疏文件）"]
+        A["object A value bytes<br/>从 A.offset 开始"] --> Z1["zero pad<br/>A.object_size 到 A.aligned_size<br/>补零，不写也不读"]
+        Z1 --> B["object B value bytes<br/>B.offset = A.end()"] --> Z2["zero pad"] --> E["……"]
+    end
 ```
 
 ## 分配一个对象：Allocate 做了什么
